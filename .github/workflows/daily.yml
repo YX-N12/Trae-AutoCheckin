@@ -1,11 +1,11 @@
 name: Trae AutoCheckin Daily
 
 on:
-  # 定时签到留给 fork 后自行开启（取消下面两行注释即可）
   schedule:
-    - cron: '23 16 * * *'  # 北京时间 00:23
-    - cron: '53 16 * * *'
-    - cron: '23 * * * *'  
+    - cron: '17 16 * * *'  # 北京时间 00:17（早窗主力）
+    - cron: '47 16 * * *'  # 北京时间 00:47（早窗补签，>12分钟冷却）
+    - cron: '17 18 * * *'  # 北京时间 02:17（夜间补签）
+    - cron: '17 10 * * *'  # 北京时间 18:17（傍晚补签）
   workflow_dispatch:
 
 concurrency:
