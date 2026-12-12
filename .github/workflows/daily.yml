@@ -2,11 +2,8 @@ name: Trae AutoCheckin Daily
 
 on:
   schedule:
-    - cron: '17 16 * * *'  # 北京时间 00:17（早窗主力）
-    - cron: '47 16 * * *'  # 北京时间 00:47（早窗补签，>12分钟冷却）
-    - cron: '17 18 * * *'  # 北京时间 02:17（夜间补签）
-    - cron: '17 10 * * *'  # 北京时间 18:17（傍晚补签）
-    - cron: '0 14 * * *'   # 北京时间 22:00
+    - cron: '17 16,18,20,22 * * *'  # 北京时间 00:17 / 02:17 / 04:17 / 06:17
+    - cron: '17 1,4,7,10,13 * * *'  # 北京时间 09:17 / 12:17 / 15:17 / 18:17 / 21:17
   workflow_dispatch:
 
 concurrency:
@@ -52,6 +49,7 @@ jobs:
 
       - name: Run checkin
         env:
+          TRAE_CONFIG: ${{ secrets.TRAE_CONFIG }}
           TRAE_ACCOUNTS: ${{ secrets.TRAE_ACCOUNTS }}
           TRAE_REFRESH_TOKEN: ${{ secrets.TRAE_REFRESH_TOKEN }}
           TRAE_REFRESH_TOKEN_2: ${{ secrets.TRAE_REFRESH_TOKEN_2 }}
@@ -71,15 +69,18 @@ jobs:
           TRAE_DEVICE_BRAND: ${{ secrets.TRAE_DEVICE_BRAND }}
           TRAE_DEVICE_NAME: ${{ secrets.TRAE_DEVICE_NAME }}
           TRAE_DEVICE_MODEL: ${{ secrets.TRAE_DEVICE_MODEL }}
+          TRAE_DEVICE_TYPE: ${{ secrets.TRAE_DEVICE_TYPE }}
+          TRAE_OS_VERSION: ${{ secrets.TRAE_OS_VERSION }}
           TRAE_CLIENT_ID: ${{ secrets.TRAE_CLIENT_ID }}
           TRAE_ONLY: ${{ secrets.TRAE_ONLY }}
           TRAE_BATCH: ${{ secrets.TRAE_BATCH }}
           TRAE_JITTER: ${{ secrets.TRAE_JITTER }}
-          TRAE_COOLDOWN_MIN: ${{ secrets.TRAE_COOLDOWN_MIN }}
+          TRAE_COOLDOWN_MIN: ${{ secrets.TRAE_COOLDOWN_MIN || '20' }}
           TRAE_PEAK_HOURS: ${{ secrets.TRAE_PEAK_HOURS }}
           TRAE_PEAK_COOLDOWN_MIN: ${{ secrets.TRAE_PEAK_COOLDOWN_MIN }}
           TRAE_CIRCUIT: ${{ secrets.TRAE_CIRCUIT }}
-          TRAE_ROTATE: ${{ secrets.TRAE_ROTATE }}
+          TRAE_CHECKIN_DEVICE_MODE: ${{ secrets.TRAE_CHECKIN_DEVICE_MODE || 'real_first' }}
+          TRAE_FAIL_ON_UNCHECKED: ${{ secrets.TRAE_FAIL_ON_UNCHECKED || '1' }}
           TRAE_VERIFY_CLAIM: ${{ secrets.TRAE_VERIFY_CLAIM }}
           QYWX_TOKEN: ${{ secrets.QYWX_TOKEN }}
           WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
