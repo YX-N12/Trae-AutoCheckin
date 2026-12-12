@@ -12,9 +12,9 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
   • 链式续期   refreshToken 会轮换，脚本自动回写最新值，长期不失效
   • 多账号     TRAE_ACCOUNTS(JSON) / TRAE_REFRESH_TOKEN[_N] / 桌面端凭据 三种配法均可
   • 自动解密   直接读 Trae 客户端 storage.json，免抓包免手抄 token
-  • 设备分离   登录 / 续期继续使用客户端真实设备证明；签到每轮生成新的 16 位数字设备号
-  • 一轮全签   默认每轮把所有未签账号全签掉，签到、领取、回查复用本轮临时设备号
-  • 抗 9074    签到请求体为 `{}`，每轮新设备号避免长期复用同一设备指纹
+  • 设备分离   登录 / 续期使用客户端真实设备证明；签到默认 real_first（优先真实 12~20 位号，9074 交替降级临时 16 位号）
+  • 一轮全签   默认每轮把所有未签账号全签掉，同轮多账号防复用，签到、领取、回查复用本轮设备号
+  • 抗 9074    签到请求体为 `{}`，Linux 环境下默认将设备头归一为 Windows / 10.0.19045
   • 失败让路   本轮没签成的交给下一轮 cron 补签，不硬轰、不拖其它账号下水
   • 积分余额   签到后用 entitlement 接口查真实余额，推送里直接给数字
   • 多路推送   企业微信群机器人 / PushPlus / Telegram，多账号结果一目了然
@@ -34,7 +34,7 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
   • cron 建议 00:23 起跑（避开 00:00~00:10 整点高峰），启动后再随机抖 0~20s
   • 实测 00:00~00:10 是全天最高峰（整点所有人一起签），cron 别用 0 分；
     本脚本启动后再随机抖 0~20s，避免同一定时任务的多个部署互相撞车
-  • 签到设备号只在单轮内复用，下一轮自动更换；续期设备证明不受影响
+  • real_first 模式下优先使用已配置真实号，遇 9074 后记录 rate_hits 在下轮交替降级到临时 16 位号
 
 📦 环境变量
   TRAE_ACCOUNTS            多账号 JSON 数组（推荐），字段见下
@@ -43,7 +43,11 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
   TRAE_ACCESS_TOKEN        单账号 accessToken（可选）
   TRAE_ICUBE_AUTH          桌面端加密凭据串（可选，自动解密）
   TRAE_STORAGE_PATH        storage.json 路径（可选，自动读取并解密）
-  TRAE_DEVICE_ID[_N]       登录 / 续期设备证明用的设备号（签到会另用每轮临时 16 位号）
+  TRAE_DEVICE_ID[_N]       客户端真实设备号（登录 / 续期与 real_first 签到共用的兜底值）
+  TRAE_CHECKIN_DEVICE_MODE 签到设备号模式：real_first（默认）/ real / temp
+  TRAE_DEVICE_TYPE         覆盖请求头 x-device-type（Linux 默认归一为 Windows）
+  TRAE_OS_VERSION          覆盖请求头 x-os-version（Linux 默认归一为 10.0.19045）
+  TRAE_FAIL_ON_UNCHECKED   设 1 时 9074 待重试或冷却跳过也以退出码 1 结束（默认 0）
   TRAE_BATCH               每轮签几个账号（可选，默认 all 一轮全签；设 1 按小时轮换）
   TRAE_JITTER              启动随机抖动（可选，默认开；设 0 关闭 0~20s 错峰等待）
   TRAE_COOLDOWN_MIN        平时 9074 冷却分钟数（可选，默认 55）
@@ -164,7 +168,9 @@ def _apply_trae_config():
                          ('deviceId', 'TRAE_DEVICE_ID'),
                          ('name', 'TRAE_DEVICE_NAME'),
                          ('model', 'TRAE_DEVICE_MODEL'),
-                         ('brand', 'TRAE_DEVICE_BRAND')):
+                         ('brand', 'TRAE_DEVICE_BRAND'),
+                         ('type', 'TRAE_DEVICE_TYPE'),
+                         ('osVersion', 'TRAE_OS_VERSION')):
             put(env, dev.get(key))
 
     # 推送
@@ -183,7 +189,9 @@ def _apply_trae_config():
                          ('peakCooldownMin', 'TRAE_PEAK_COOLDOWN_MIN'),
                          ('jitter', 'TRAE_JITTER'),
                          ('verifyClaim', 'TRAE_VERIFY_CLAIM'),
-                         ('circuit', 'TRAE_CIRCUIT')):
+                         ('circuit', 'TRAE_CIRCUIT'),
+                         ('checkinDeviceMode', 'TRAE_CHECKIN_DEVICE_MODE'),
+                         ('failOnUnchecked', 'TRAE_FAIL_ON_UNCHECKED')):
             put(env, sch.get(key))
 
     # 账号：重新序列化成旧版 TRAE_ACCOUNTS JSON 数组（字段名已兼容，直接透传）。
@@ -474,7 +482,7 @@ def today_str():
 
 
 def load_state():
-    """返回 {'date': 'YYYY-MM-DD', 'done': {key: {...}}, 'cooldown': {key: 'YYYY-MM-DD HH:MM'}}。
+    """返回 {'date': 'YYYY-MM-DD', 'done': {key: {...}}, 'cooldown': {key: 'YYYY-MM-DD HH:MM'}, 'rate_hits': {key: int}}。
     跨天自动清空。"""
     try:
         with open(STATE_FILE, 'r', encoding='utf-8') as fh:
@@ -482,20 +490,25 @@ def load_state():
     except Exception:
         st = {}
     if st.get('date') != today_str():
-        st = {'date': today_str(), 'done': {}, 'cooldown': {}}
+        st = {'date': today_str(), 'done': {}, 'cooldown': {}, 'rate_hits': {}}
     st.setdefault('done', {})
     st.setdefault('cooldown', {})
+    st.setdefault('rate_hits', {})
     return st
+
+
+def _save_state(st, tag='状态'):
+    try:
+        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
+            json.dump(st, fh, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print('⚠️  [%s] 写入失败: %s' % (tag, e))
 
 
 def mark_done(key, info):
     st = load_state()
     st['done'][str(key)] = info
-    try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print('⚠️  [状态] 写入失败:', e)
+    _save_state(st, '状态')
 
 
 def cooldown_minutes():
@@ -509,14 +522,32 @@ def cooldown_minutes():
 
 def set_cooldown(key, minutes):
     """9074 后给该账号记一个冷却时间：短时间反复戳只会延长限流窗口，
-    冷却到点后下一轮会用新的临时设备号补签。"""
+    冷却到点后下一轮按策略自动补签。"""
     st = load_state()
     st['cooldown'][str(key)] = time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + minutes * 60))
+    _save_state(st, '冷却')
+
+
+def rate_hits_of(key, state=None):
+    """返回该账号当日命中 9074 的次数。"""
+    st = state if state is not None else load_state()
     try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print('⚠️  [冷却] 写入失败: %s' % e)
+        return max(0, int((st.get('rate_hits') or {}).get(str(key), 0) or 0))
+    except Exception:
+        return 0
+
+
+def record_rate_hit(key):
+    """记录当日一次 9074 命中，供 real_first 模式在下轮交替降级到临时 16 位号。"""
+    st = load_state()
+    hits = st.setdefault('rate_hits', {})
+    k = str(key)
+    try:
+        hits[k] = max(0, int(hits.get(k, 0) or 0)) + 1
+    except Exception:
+        hits[k] = 1
+    _save_state(st, '限流计数')
+    return hits[k]
 
 
 def cooldown_left(key, state=None):
@@ -596,14 +627,31 @@ def _post(url, headers, body='{}', timeout=30):
         return -1, str(e)
 
 
+def _ug_device_platform():
+    """返回 (x-device-type, x-os-version)。
+
+    支持通过 TRAE_DEVICE_TYPE / TRAE_OS_VERSION 显式覆写；
+    未覆写时，Linux 环境默认归一为 Windows / 10.0.19045，
+    避免 GitHub Actions / 容器将 Linux 内核信息带入桌面端签到请求头。
+    """
+    sys_name = (platform.system() or '').strip()
+    is_linux = sys_name.lower() == 'linux'
+    default_type = 'Windows' if (is_linux or not sys_name) else sys_name
+    default_os = '10.0.19045' if (is_linux or not sys_name) else ((platform.version() or '').strip() or '10.0.19045')
+    device_type = os.getenv('TRAE_DEVICE_TYPE', '').strip() or default_type
+    os_version = os.getenv('TRAE_OS_VERSION', '').strip() or default_os
+    return device_type, os_version
+
+
 def ug_headers(token, device_id):
     # 与桌面端 _applyUgDeviceHeaders 对齐：缺这些设备头会被服务端拒成 9074
     headers = {'Authorization': 'Cloud-IDE-JWT ' + token, 'X-User-Region': 'CN',
                'User-Agent': UA, 'Content-Type': 'application/json'}
     if device_id:
         headers['x-device-id'] = device_id
-    headers['x-device-type'] = platform.system() or 'Windows'
-    headers['x-os-version'] = platform.version() or '10.0.19045'
+    device_type, os_version = _ug_device_platform()
+    headers['x-device-type'] = device_type
+    headers['x-os-version'] = os_version
     headers['x-app-version'] = IdeVersion
     brand = os.getenv('TRAE_DEVICE_BRAND', '').strip()
     if brand:
@@ -748,7 +796,10 @@ def device_keys_for(acc):
     """取设备证明材料：账号字段 > 环境变量 > 本机 storage.json，取不到返回 None。"""
     priv = norm_pem(str(acc.get('deviceKeyPem') or '') or os.getenv('TRAE_DEVICE_KEY_PEM', ''))
     pub = norm_pem(str(acc.get('devicePubPem') or '') or os.getenv('TRAE_DEVICE_PUB_PEM', ''))
-    did = str(acc.get('_realDid') or acc.get('deviceId') or '').strip()
+    did = (str(acc.get('_realDid') or '').strip()
+           or str(acc.get('realDeviceId') or '').strip()
+           or str(acc.get('deviceId') or '').strip()
+           or os.getenv('TRAE_DEVICE_ID', '').strip())
     mid = str(acc.get('machineId') or '').strip() or os.getenv('TRAE_MACHINE_ID', '').strip()
     if priv and pub and did:
         return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub, 'machineId': mid}
@@ -982,7 +1033,7 @@ def real_device_ids():
 
 
 def device_id_for(acc, manual=''):
-    """优先级：客户端真实设备号 > 手动 deviceId > 已持久化 > 生成兜底。
+    """优先级：客户端真实设备号 > 手动/账号 deviceId > TRAE_DEVICE_ID 环境变量 > 已持久化 > 生成兜底。
 
     实测（同账号同时刻对照）：x-device-id 用客户端注册过的真实号才能过设备检查，
     生成的号一律被拒成 9074。所以本机读得到真实号时，它优先于配置里的任何值；
@@ -991,11 +1042,13 @@ def device_id_for(acc, manual=''):
 
     种子必须用稳定键(_acct_key)：早先用 accessToken 做种子，而 accessToken
     每次续期都会变，导致设备号每轮都换 —— "设备不停更换"本身就是高危信号。"""
-    real = str(acc.get('_realDid') or '').strip()
+    real = str(acc.get('_realDid') or acc.get('realDeviceId') or '').strip()
     if is_valid_device_id(real):
         return real
-    if is_valid_device_id(manual):
-        return str(manual).strip()
+    for cand in (manual, acc.get('deviceId'), os.getenv('TRAE_DEVICE_ID', '')):
+        val = str(cand or '').strip()
+        if is_valid_device_id(val):
+            return val
     seed = _acct_key(acc)
     ids = load_device_ids()
     if seed in ids:
@@ -1004,6 +1057,68 @@ def device_id_for(acc, manual=''):
     ids[seed] = new_id
     save_device_ids(ids)
     return new_id
+
+
+def checkin_device_mode():
+    """签到设备号模式：real_first（默认）/ real / temp。"""
+    mode = os.getenv('TRAE_CHECKIN_DEVICE_MODE', 'real_first').strip().lower()
+    return mode if mode in ('real_first', 'real', 'temp') else 'real_first'
+
+
+def configured_real_device_ids(acc):
+    """返回该账号已配置的真实 12~20 位数字设备号候选列表（去重保序）。"""
+    out = []
+    for cand in (acc.get('_realDid'), acc.get('realDeviceId'),
+                 acc.get('deviceId'), os.getenv('TRAE_DEVICE_ID', '')):
+        val = str(cand or '').strip()
+        if is_valid_device_id(val) and val not in out:
+            out.append(val)
+    return out
+
+
+def _next_temp_device_id(used_devices=None):
+    cid = fresh_checkin_device_id()
+    if used_devices is not None:
+        for _ in range(16):
+            if cid not in used_devices:
+                break
+            cid = fresh_checkin_device_id()
+    return cid
+
+
+def pick_checkin_device_id(acc, used_devices=None, state=None):
+    """按 TRAE_CHECKIN_DEVICE_MODE 为本轮签到选择 x-device-id，返回 (device_id, source)。
+
+    - real_first（默认）：优先已配置的真实 12~20 位数字设备号，同轮多账号防复用；
+      若当日已有 9074 命中（rate_hits 为奇数），本轮交替降级到临时 16 位号。
+    - real：始终优先已配置的真实号（仅无可用真实号或同轮已被占用时降级临时号）。
+    - temp：每轮始终使用新生成的临时 16 位号。
+    """
+    mode = checkin_device_mode()
+    used = used_devices if used_devices is not None else set()
+    if mode == 'temp':
+        cid = _next_temp_device_id(used)
+        used.add(cid)
+        return cid, 'temp'
+
+    candidates = configured_real_device_ids(acc)
+    if mode == 'real_first':
+        hits = rate_hits_of(_acct_key(acc), state=state)
+        if hits % 2 == 1:
+            cid = _next_temp_device_id(used)
+            used.add(cid)
+            return cid, 'temp(9074交替降级)'
+
+    for cand in candidates:
+        if cand not in used:
+            used.add(cand)
+            return cand, 'real'
+
+    cid = _next_temp_device_id(used)
+    used.add(cid)
+    if candidates:
+        return cid, 'temp(同轮防复用)'
+    return cid, 'temp'
 
 
 # ══════════════════ 账号读取 ══════════════════
@@ -1373,21 +1488,22 @@ def push(title, text):
 
 
 # ══════════════════ 单个账号处理 ══════════════════
-def checkin_account(acc, cache):
+def checkin_account(acc, cache, used_devices=None):
     name = acc.get('_name') or acc.get('name') or acc.get('uid') or '(未知)'
-    result = {'name': name, 'uid': acc.get('uid', '-'), 'icon': '✅',
+    result = {'name': name, 'uid': acc.get('uid', '-'), 'icon': '❌',
               'status': '失败', 'credits': '-', 'detail': '', '_claimed': False}
 
     if not acc.get('accessToken'):
         ok, msg = ensure_token(acc, cache) if acc.get('refreshToken') else (False, '解密后无 token')
         if not ok:
+            result['icon'] = '🔑' if acc.get('refreshToken') else '❌'
             result['status'] = 'token失效' if acc.get('refreshToken') else '无token'
             result['detail'] = msg
             return result
 
+    checkin_device_id, checkin_device_src = pick_checkin_device_id(acc, used_devices=used_devices)
     acc['deviceId'] = device_id_for(acc, acc.get('deviceId', ''))
-    checkin_device_id = fresh_checkin_device_id()
-    print('📱 [签到设备号] %s: %s' % (name, checkin_device_id))
+    print('📱 [签到设备号] %s: %s (%s)' % (name, checkin_device_id, checkin_device_src))
     log_head('📡 %s 签到状态查询' % name)
 
     checked_in, credits, enable, code, raw = status_of(
@@ -1440,6 +1556,7 @@ def checkin_account(acc, cache):
     ok, code, msg, gained = claim_with_retry(acc, cache, checkin_device_id)
     if code == RATE_CODE:
         set_cooldown(_acct_key(acc), cooldown_minutes())
+        record_rate_hit(_acct_key(acc))
     if ok:
         # claim 的 code=0 可能是假成功：当日已签过的账号对任何 device_id 都回 0
         # （上游实测）。所以「真领到」以**同一个 device_id 回查** checked_in 是否翻转
@@ -1459,6 +1576,7 @@ def checkin_account(acc, cache):
                 print('⏳ [结果] 未确认到账，转下轮')
                 return result
         pts = credits_summary(acc)
+        result['icon'] = '✅'
         result['status'] = '签到成功'
         gain = ('，本次 +%s 积分' % _fmt(gained)) if gained else ''
         if pts is not None:
@@ -1496,9 +1614,95 @@ def _fmt(v):
         return str(v)
 
 
+def _md_cell(v):
+    return str(v if v is not None else '-').replace('\r', ' ').replace('\n', ' ').replace('|', '\\|')
+
+
+def _gh_escape_data(v):
+    return str(v or '').replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def _gh_escape_prop(v):
+    return (_gh_escape_data(v)
+            .replace(':', '%3A')
+            .replace(',', '%2C'))
+
+
+def fail_on_unchecked_enabled():
+    return os.getenv('TRAE_FAIL_ON_UNCHECKED', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def compute_exit_code(results, fail_on_unchecked=None):
+    """计算进程退出码：
+    - 存在硬失败（token失效 / 无token / 鉴权失败 / 未开放 / 失败 / 异常）→ 1
+    - 当 TRAE_FAIL_ON_UNCHECKED=1 且存在未签成（9074 待重试 / 冷却跳过 / 待确认）→ 1
+    - 其余情况 → 0
+    """
+    if fail_on_unchecked is None:
+        fail_on_unchecked = fail_on_unchecked_enabled()
+    hard_n = sum(1 for r in results
+                 if r.get('status') not in ('签到成功', '已签到') and r.get('status') not in SOFT)
+    if hard_n > 0:
+        return 1
+    soft_n = sum(1 for r in results if r.get('status') in SOFT)
+    if fail_on_unchecked and soft_n > 0:
+        return 1
+    return 0
+
+
+def write_github_summary(results, ok_n, already_n, soft_n, hard_n, exit_code):
+    """在 GitHub Actions 下写入 $GITHUB_STEP_SUMMARY Markdown 汇总表。"""
+    summary_path = os.getenv('GITHUB_STEP_SUMMARY', '').strip()
+    if not summary_path:
+        return
+    lines = [
+        '## 🤖 Trae AutoCheckin 签到汇总',
+        '',
+        '- 时间：`%s`（北京时间）' % bj(),
+        '- 统计：✅ 成功 %d | ☑️ 已签 %d | ⏳ 待重试/冷却 %d | ❌ 失败 %d' % (ok_n, already_n, soft_n, hard_n),
+        '- 设备模式：`%s` | 退出码：`%d`' % (checkin_device_mode(), exit_code),
+        '',
+        '| 账号 | UID | 状态 | 积分 | 详情 |',
+        '| --- | --- | --- | --- | --- |',
+    ]
+    for r in results:
+        credits = r.get('credits', '-')
+        if isinstance(credits, (int, float)) and not isinstance(credits, bool):
+            credits = _fmt(credits)
+        lines.append('| %s | %s | %s %s | %s | %s |' % (
+            _md_cell(r.get('name', '-')),
+            _md_cell(r.get('uid', '-')),
+            _md_cell(r.get('icon', '')),
+            _md_cell(r.get('status', '-')),
+            _md_cell(credits),
+            _md_cell(r.get('detail', '')),
+        ))
+    lines.append('')
+    try:
+        with open(summary_path, 'a', encoding='utf-8') as fh:
+            fh.write('\n'.join(lines) + '\n')
+    except Exception as e:
+        print('⚠️  [Summary] 写入 GITHUB_STEP_SUMMARY 失败: %s' % e)
+
+
+def emit_github_annotations(results):
+    """在 GitHub Actions 下输出 ::warning:: / ::error:: 注解，避免假绿勾无感。"""
+    if os.getenv('GITHUB_ACTIONS', '').strip().lower() != 'true':
+        return
+    for r in results:
+        status = r.get('status') or ''
+        if status in ('签到成功', '已签到'):
+            continue
+        level = 'warning' if status in SOFT else 'error'
+        title = _gh_escape_prop('Trae Checkin %s' % status)
+        msg = _gh_escape_data('%s(%s): %s' % (
+            r.get('name', '-'), r.get('uid', '-'), r.get('detail', status)))
+        print('::%s title=%s::%s' % (level, title, msg))
+
+
 # ══════════════════ 主流程 ══════════════════
-SOFT = ('待重试',)               # 限流类，冷却到点由 cron 补签，不算失败
-DEAD = ('未开放', '鉴权失败')      # 需要人工处理
+SOFT = ('待重试', '待确认', '冷却跳过')  # 限流/冷却类，由后续 cron 补签
+DEAD = ('未开放', '鉴权失败')            # 需要人工处理
 COOLDOWN_MIN = 55                # 平时 9074 冷却分钟数（实测 8 小时后仍未解除，一小时一试）
 PEAK_COOLDOWN_MIN = 12           # 早窗内的短冷却，好让下一轮还在窗口里补签
 GAP_MIN, GAP_MAX = 12, 25        # 实测 25s 间隔可让相邻账号连续签到成功
@@ -1513,22 +1717,27 @@ def main():
     state = load_state()
     for acc in accounts:
         key = _acct_key(acc)
+        name = acc.get('_name') or acc.get('name') or key
         rec = (state.get('done') or {}).get(key)
         if rec:
-            results.append({'name': acc.get('_name') or acc.get('name') or key,
+            results.append({'name': name,
                             'uid': acc.get('uid', '-'), 'icon': '☑️', 'status': '已签到',
                             'credits': rec.get('credits', '-'),
                             'detail': '今日已完成（%s），跳过请求' % rec.get('at', '-')})
-            print('☑️  [%s] 今日已签到，跳过' % (acc.get('_name') or acc.get('name') or key))
+            print('☑️  [%s] 今日已签到，跳过' % name)
         else:
-            left = cooldown_left(key)
+            left = cooldown_left(key, state=state)
             if left > 0:
-                print('⏳ [冷却] %s 9074 冷却中，还剩 %d 分钟，本轮跳过'
-                      % (acc.get('_name') or acc.get('name') or key, (left + 59) // 60))
+                mins = (left + 59) // 60
+                results.append({'name': name,
+                                'uid': acc.get('uid', '-'), 'icon': '⏳', 'status': '冷却跳过',
+                                'credits': '-',
+                                'detail': '9074 冷却中，还剩 %d 分钟，本轮跳过' % mins})
+                print('⏳ [冷却] %s 9074 冷却中，还剩 %d 分钟，本轮跳过' % (name, mins))
             else:
                 pending.append(acc)
     if not pending:
-        if any(cooldown_left(_acct_key(a)) > 0 for a in accounts):
+        if any(cooldown_left(_acct_key(a), state=state) > 0 for a in accounts):
             print('⏳ 全部待签账号都在冷却中，等冷却到点由 cron 补签')
         else:
             print('✅ 全部账号今日均已完成，无需请求接口')
@@ -1543,6 +1752,7 @@ def main():
         time.sleep(wait)
 
     prev_claimed = False
+    used_devices = set()
     for idx, acc in enumerate(batch):
         # 只有上一次真的发过 claim 才需要错峰；纯只读的 status 查询不必等待，
         # 否则"全部已签到"的巡检也要白等一分多钟。
@@ -1551,7 +1761,7 @@ def main():
             print('\n⏳ [间隔] 等待 %d 秒后处理下一个账号...' % gap)
             time.sleep(gap)
         try:
-            r = checkin_account(acc, cache)
+            r = checkin_account(acc, cache, used_devices=used_devices)
             if r['status'] == '待重试':
                 # 实测 9074 是按账号/时间片的容量门，与出口 IP 无关，
                 # 所以不再"连坐"：失败的记冷却，后面的账号继续签。
@@ -1579,19 +1789,24 @@ def main():
     soft_n = sum(1 for r in results if r['status'] in SOFT)
     dead_n = sum(1 for r in results if r['status'] in DEAD)
     fail_n = len(results) - ok_n - already_n - soft_n - dead_n
+    hard_n = fail_n + dead_n
+    exit_code = compute_exit_code(results)
 
-    log_box(['✅ 成功 %d  ☑️ 已签 %d  ⏳ 待重试 %d  ❌ 失败 %d' % (ok_n, already_n, soft_n, fail_n + dead_n),
+    log_box(['✅ 成功 %d  ☑️ 已签 %d  ⏳ 待重试 %d  ❌ 失败 %d' % (ok_n, already_n, soft_n, hard_n),
              '🕒 结束时间: %s' % bj()], '🏁 Trae SOLO 签到完成')
 
     out = ['🕒 时间：%s' % bj(),
-           '✅ 成功 %d  ☑️ 已签 %d  ⏳ 待重试 %d  ❌ 失败 %d' % (ok_n, already_n, soft_n, fail_n + dead_n)]
+           '✅ 成功 %d  ☑️ 已签 %d  ⏳ 待重试 %d  ❌ 失败 %d' % (ok_n, already_n, soft_n, hard_n)]
     for r in results:
         out.append('%s %s(%s): %s | %s' % (r['icon'], r['name'], r['uid'], r['status'], r['detail']))
     # 逐账号明细也打到终端：只看汇总框时「失败 1」看不出原因，排障必须先能看到它
     for r in results:
         print('%s [%s] %s：%s' % (r['icon'], r['status'], r['name'], r['detail']))
     push('🤖 Trae SOLO 多账号签到', '\n'.join(out))
+    write_github_summary(results, ok_n, already_n, soft_n, hard_n, exit_code)
+    emit_github_annotations(results)
+    return exit_code
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -368,6 +369,267 @@ class TraeTelegramPushTests(unittest.TestCase):
             self.assertFalse(CHECKIN.notify_telegram("title", "body"))
         self.assertNotIn("secret-bot-token", output.getvalue())
         self.assertIn("RuntimeError", output.getvalue())
+
+
+class TraeDeviceFallbackAndModeTests(unittest.TestCase):
+    def test_device_id_for_falls_back_to_env_trae_device_id(self):
+        account = {"uid": "u1"}
+        with patch.dict(os.environ, {"TRAE_DEVICE_ID": "7600123456789012"}, clear=False):
+            self.assertEqual("7600123456789012", CHECKIN.device_id_for(account))
+
+    def test_device_id_for_prefers_real_and_manual_over_env(self):
+        with patch.dict(os.environ, {"TRAE_DEVICE_ID": "7600123456789012"}, clear=False):
+            self.assertEqual(
+                "1111111111111111",
+                CHECKIN.device_id_for({"uid": "u1", "_realDid": "1111111111111111"}, "2222222222222222"),
+            )
+            self.assertEqual(
+                "2222222222222222",
+                CHECKIN.device_id_for({"uid": "u1"}, "2222222222222222"),
+            )
+
+    def test_device_keys_for_falls_back_to_env_trae_device_id(self):
+        env = {
+            "TRAE_DEVICE_KEY_PEM": "FAKE_PRIV",
+            "TRAE_DEVICE_PUB_PEM": "FAKE_PUB",
+            "TRAE_DEVICE_ID": "7600123456789012",
+            "TRAE_MACHINE_ID": "machine-1",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(CHECKIN, "local_device_keys", return_value=None):
+            keys = CHECKIN.device_keys_for({"uid": "u1"})
+        self.assertEqual("7600123456789012", keys["deviceId"])
+        self.assertEqual("FAKE_PRIV", keys["privateKeyPem"])
+        self.assertEqual("FAKE_PUB", keys["publicKeyPem"])
+        self.assertEqual("machine-1", keys["machineId"])
+
+    def test_real_first_prefers_configured_real_device_and_prevents_same_round_reuse(self):
+        acc1 = {"uid": "u1", "_name": "账号1"}
+        acc2 = {"uid": "u2", "_name": "账号2"}
+        used = set()
+        env = {
+            "TRAE_DEVICE_ID": "7600123456789012",
+            "TRAE_CHECKIN_DEVICE_MODE": "real_first",
+        }
+        empty_state = {"date": CHECKIN.today_str(), "done": {}, "cooldown": {}, "rate_hits": {}}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(CHECKIN, "fresh_checkin_device_id", return_value="9999888877776666"):
+            d1, src1 = CHECKIN.pick_checkin_device_id(acc1, used_devices=used, state=empty_state)
+            d2, src2 = CHECKIN.pick_checkin_device_id(acc2, used_devices=used, state=empty_state)
+        self.assertEqual("7600123456789012", d1)
+        self.assertEqual("real", src1)
+        self.assertEqual("9999888877776666", d2)
+        self.assertIn("防复用", src2)
+        self.assertNotEqual(d1, d2)
+
+    def test_real_first_alternates_to_temp_after_9074_rate_hits(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            account = {
+                "accessToken": "token",
+                "refreshToken": "refresh",
+                "uid": "u-alt",
+                "name": "alt-tester",
+                "_realDid": "7600123456789012",
+            }
+            env = {"TRAE_CHECKIN_DEVICE_MODE": "real_first"}
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(CHECKIN, "STATE_FILE", state_file), \
+                    patch.object(CHECKIN, "fresh_checkin_device_id", return_value="8888777766665555"), \
+                    patch.object(CHECKIN, "status_of", return_value=(False, 0, True, 0, "{}")) as status_mock, \
+                    patch.object(CHECKIN, "claim_with_retry", return_value=(False, 9074, "too many", None)) as claim_mock:
+                # 第 1 轮：rate_hits=0 -> 使用真实设备号；遇 9074 后 rate_hits=1
+                with redirect_stdout(io.StringIO()):
+                    r1 = CHECKIN.checkin_account(dict(account), {})
+                self.assertEqual("待重试", r1["status"])
+                self.assertEqual(1, CHECKIN.rate_hits_of("u-alt"))
+
+                # 第 2 轮：rate_hits=1（奇数）-> 交替降级到临时 16 位号；遇 9074 后 rate_hits=2
+                with redirect_stdout(io.StringIO()):
+                    r2 = CHECKIN.checkin_account(dict(account), {})
+                self.assertEqual("待重试", r2["status"])
+                self.assertEqual(2, CHECKIN.rate_hits_of("u-alt"))
+
+                # 第 3 轮：rate_hits=2（偶数）-> 交替回到真实设备号
+                with redirect_stdout(io.StringIO()):
+                    r3 = CHECKIN.checkin_account(dict(account), {})
+                self.assertEqual("待重试", r3["status"])
+                self.assertEqual(3, CHECKIN.rate_hits_of("u-alt"))
+
+            self.assertEqual(
+                [
+                    ("token", "7600123456789012"),
+                    ("token", "8888777766665555"),
+                    ("token", "7600123456789012"),
+                ],
+                [call.args for call in status_mock.call_args_list],
+            )
+            self.assertEqual(
+                ["7600123456789012", "8888777766665555", "7600123456789012"],
+                [call.args[2] for call in claim_mock.call_args_list],
+            )
+
+    def test_device_mode_real_and_temp_overrides(self):
+        acc = {"uid": "u-mode", "_realDid": "7600123456789012"}
+        hit_state = {"date": CHECKIN.today_str(), "done": {}, "cooldown": {}, "rate_hits": {"u-mode": 1}}
+
+        with patch.dict(os.environ, {"TRAE_CHECKIN_DEVICE_MODE": "real"}, clear=False):
+            did, src = CHECKIN.pick_checkin_device_id(acc, state=hit_state)
+        self.assertEqual("7600123456789012", did)
+        self.assertEqual("real", src)
+
+        with patch.dict(os.environ, {"TRAE_CHECKIN_DEVICE_MODE": "temp"}, clear=False), \
+                patch.object(CHECKIN, "fresh_checkin_device_id", return_value="1234123412341234"):
+            did, src = CHECKIN.pick_checkin_device_id(acc, state=hit_state)
+        self.assertEqual("1234123412341234", did)
+        self.assertEqual("temp", src)
+
+
+class TraeHeadersAndIconTests(unittest.TestCase):
+    def test_ug_headers_normalizes_linux_to_windows_defaults(self):
+        env = {"TRAE_DEVICE_TYPE": "", "TRAE_OS_VERSION": "", "TRAE_DEVICE_BRAND": ""}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(CHECKIN.platform, "system", return_value="Linux"), \
+                patch.object(CHECKIN.platform, "version", return_value="#1 SMP Ubuntu 6.8"):
+            headers = CHECKIN.ug_headers("tok", "7600123456789012")
+        self.assertEqual("Windows", headers["x-device-type"])
+        self.assertEqual("10.0.19045", headers["x-os-version"])
+        self.assertEqual("7600123456789012", headers["x-device-id"])
+
+    def test_ug_headers_allows_env_override_for_device_type_and_os_version(self):
+        env = {"TRAE_DEVICE_TYPE": "Darwin", "TRAE_OS_VERSION": "23.6.0"}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(CHECKIN.platform, "system", return_value="Linux"), \
+                patch.object(CHECKIN.platform, "version", return_value="#1 SMP Ubuntu"):
+            headers = CHECKIN.ug_headers("tok", "7600123456789012")
+        self.assertEqual("Darwin", headers["x-device-type"])
+        self.assertEqual("23.6.0", headers["x-os-version"])
+
+    def test_ug_headers_preserves_non_linux_platform_when_unoverridden(self):
+        env = {"TRAE_DEVICE_TYPE": "", "TRAE_OS_VERSION": ""}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(CHECKIN.platform, "system", return_value="Windows"), \
+                patch.object(CHECKIN.platform, "version", return_value="10.0.22631"):
+            headers = CHECKIN.ug_headers("tok", "7600123456789012")
+        self.assertEqual("Windows", headers["x-device-type"])
+        self.assertEqual("10.0.22631", headers["x-os-version"])
+
+    def test_token_expired_and_missing_token_never_show_green_check_icon(self):
+        with patch.object(CHECKIN, "ensure_token", return_value=(False, "refresh http=400 code=20101")), \
+                redirect_stdout(io.StringIO()):
+            r_expired = CHECKIN.checkin_account({"refreshToken": "rt", "name": "expired"}, {})
+            r_missing = CHECKIN.checkin_account({"name": "empty"}, {})
+        self.assertEqual("token失效", r_expired["status"])
+        self.assertNotEqual("✅", r_expired["icon"])
+        self.assertEqual("🔑", r_expired["icon"])
+        self.assertEqual("无token", r_missing["status"])
+        self.assertEqual("❌", r_missing["icon"])
+
+
+class TraeExitCodeAndGitHubOutputTests(unittest.TestCase):
+    def test_compute_exit_code_matrix(self):
+        ok_res = [{"status": "签到成功"}, {"status": "已签到"}]
+        rate_res = [{"status": "待重试"}]
+        cooldown_res = [{"status": "冷却跳过"}]
+        hard_res = [{"status": "token失效"}]
+
+        self.assertEqual(0, CHECKIN.compute_exit_code(ok_res, fail_on_unchecked=False))
+        self.assertEqual(0, CHECKIN.compute_exit_code(ok_res, fail_on_unchecked=True))
+        self.assertEqual(0, CHECKIN.compute_exit_code(rate_res, fail_on_unchecked=False))
+        self.assertEqual(1, CHECKIN.compute_exit_code(rate_res, fail_on_unchecked=True))
+        self.assertEqual(0, CHECKIN.compute_exit_code(cooldown_res, fail_on_unchecked=False))
+        self.assertEqual(1, CHECKIN.compute_exit_code(cooldown_res, fail_on_unchecked=True))
+        self.assertEqual(1, CHECKIN.compute_exit_code(hard_res, fail_on_unchecked=False))
+        self.assertEqual(1, CHECKIN.compute_exit_code(hard_res, fail_on_unchecked=True))
+
+    def test_main_writes_github_summary_annotations_and_respects_fail_on_unchecked(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_file = os.path.join(tmpdir, "summary.md")
+            state_file = os.path.join(tmpdir, "state.json")
+            # 构造一个处于冷却中的账号状态
+            future = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 15 * 60))
+            with open(state_file, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "date": CHECKIN.today_str(),
+                    "done": {},
+                    "cooldown": {"u-cool": future},
+                    "rate_hits": {"u-cool": 1},
+                }, fh)
+
+            accounts = [
+                {"uid": "u-cool", "_name": "冷却号", "accessToken": "tok1"},
+                {"uid": "u-rate", "_name": "限流号", "accessToken": "tok2"},
+            ]
+            rate_result = {
+                "name": "限流号", "uid": "u-rate", "icon": "⏳",
+                "status": "待重试", "credits": "-",
+                "detail": "参与用户太多(9074)", "_claimed": True,
+            }
+            env = {
+                "GITHUB_STEP_SUMMARY": summary_file,
+                "GITHUB_ACTIONS": "true",
+                "TRAE_JITTER": "0",
+                "TRAE_FAIL_ON_UNCHECKED": "1",
+            }
+            stdout = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(CHECKIN, "STATE_FILE", state_file), \
+                    patch.object(CHECKIN, "load_accounts", return_value=accounts), \
+                    patch.object(CHECKIN, "load_cache", return_value={}), \
+                    patch.object(CHECKIN, "checkin_account", return_value=rate_result), \
+                    patch.object(CHECKIN, "push"), \
+                    redirect_stdout(stdout):
+                rc = CHECKIN.main()
+
+            self.assertEqual(1, rc)
+            out = stdout.getvalue()
+            self.assertIn("::warning title=Trae Checkin 冷却跳过::冷却号(u-cool):", out)
+            self.assertIn("::warning title=Trae Checkin 待重试::限流号(u-rate):", out)
+            summary = Path(summary_file).read_text(encoding="utf-8")
+            self.assertIn("| 账号 | UID | 状态 | 积分 | 详情 |", summary)
+            self.assertIn("| 冷却号 | u-cool | ⏳ 冷却跳过 |", summary)
+            self.assertIn("| 限流号 | u-rate | ⏳ 待重试 |", summary)
+            self.assertIn("退出码：`1`", summary)
+
+    def test_main_emits_error_annotation_and_exits_1_on_hard_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            accounts = [{"uid": "u-bad", "_name": "失效号", "refreshToken": "rt"}]
+            hard_result = {
+                "name": "失效号", "uid": "u-bad", "icon": "🔑",
+                "status": "token失效", "credits": "-",
+                "detail": "refresh http=400 code=20101", "_claimed": False,
+            }
+            env = {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_STEP_SUMMARY": "",
+                "TRAE_JITTER": "0",
+                "TRAE_FAIL_ON_UNCHECKED": "0",
+            }
+            stdout = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(CHECKIN, "STATE_FILE", state_file), \
+                    patch.object(CHECKIN, "load_accounts", return_value=accounts), \
+                    patch.object(CHECKIN, "load_cache", return_value={}), \
+                    patch.object(CHECKIN, "checkin_account", return_value=hard_result), \
+                    patch.object(CHECKIN, "push"), \
+                    redirect_stdout(stdout):
+                rc = CHECKIN.main()
+            self.assertEqual(1, rc)
+            self.assertIn("::error title=Trae Checkin token失效::失效号(u-bad):", stdout.getvalue())
+
+    def test_daily_workflow_schedule_and_env_defaults(self):
+        workflow = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
+        self.assertIn("cron: '17 16,18,20,22 * * *'", workflow)
+        self.assertIn("cron: '17 1,4,7,10,13 * * *'", workflow)
+        self.assertIn("TRAE_CONFIG: ${{ secrets.TRAE_CONFIG }}", workflow)
+        self.assertIn("TRAE_DEVICE_TYPE: ${{ secrets.TRAE_DEVICE_TYPE }}", workflow)
+        self.assertIn("TRAE_OS_VERSION: ${{ secrets.TRAE_OS_VERSION }}", workflow)
+        self.assertIn("TRAE_COOLDOWN_MIN: ${{ secrets.TRAE_COOLDOWN_MIN || '20' }}", workflow)
+        self.assertIn("TRAE_CHECKIN_DEVICE_MODE: ${{ secrets.TRAE_CHECKIN_DEVICE_MODE || 'real_first' }}", workflow)
+        self.assertIn("TRAE_FAIL_ON_UNCHECKED: ${{ secrets.TRAE_FAIL_ON_UNCHECKED || '1' }}", workflow)
+        self.assertNotIn("TRAE_ROTATE", workflow)
+        self.assertIn("always()", workflow)
 
 
 if __name__ == "__main__":
